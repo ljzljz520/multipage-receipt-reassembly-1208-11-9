@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>续页识读 · 长票合并</title>
+<style>
+  :root { --bg:#0f1216; --panel:#171c22; --line:#2a323c; --ink:#dbe3ec; --dim:#8b97a6;
+          --ok:#3ecf8e; --warn:#e5b566; --bad:#e5675f; --accent:#5aa9e6; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;
+         background:var(--bg); color:var(--ink); }
+  header { padding:14px 20px; border-bottom:1px solid var(--line); display:flex;
+           align-items:center; gap:16px; flex-wrap:wrap; }
+  h1 { font-size:15px; margin:0; font-weight:600; letter-spacing:.3px; }
+  .tag { color:var(--dim); font-size:12px; }
+  main { padding:16px 20px; display:grid; gap:16px; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:14px 16px; }
+  .row { display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
+  .row + .row { margin-top:10px; }
+  button { background:#22303c; color:var(--ink); border:1px solid var(--line);
+           border-radius:6px; padding:7px 14px; font:inherit; cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  button:disabled { opacity:.5; cursor:default; }
+  input[type=text] { background:#0c1014; border:1px solid var(--line); color:var(--ink);
+                     border-radius:6px; padding:7px 10px; font:inherit; width:180px; }
+  .switch { display:inline-flex; align-items:center; gap:8px; cursor:pointer; user-select:none; }
+  .switch input { appearance:none; width:40px; height:22px; border-radius:11px;
+                  background:#2a323c; position:relative; transition:.15s; cursor:pointer; }
+  .switch input:checked { background:var(--warn); }
+  .switch input::after { content:""; position:absolute; top:3px; left:3px; width:16px;
+                         height:16px; border-radius:50%; background:#0f1216; transition:.15s; }
+  .switch input:checked::after { left:21px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th,td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--dim); font-weight:500; position:sticky; top:0; background:var(--panel); }
+  .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); }
+  .dim { color:var(--dim); }
+  .scroll { max-height:340px; overflow:auto; border:1px solid var(--line); border-radius:6px; }
+  .kpis { display:flex; gap:24px; flex-wrap:wrap; }
+  .kpi .n { font-size:20px; } .kpi .l { color:var(--dim); font-size:12px; }
+  .pill { display:inline-block; padding:1px 7px; border-radius:10px; font-size:11px;
+          border:1px solid var(--line); }
+  #detail table td.num { text-align:right; font-variant-numeric:tabular-nums; }
+  .meta { color:var(--dim); font-size:12px; }
+  .err { color:var(--bad); }
+</style>
+</head>
+<body>
+<header>
+  <h1>续页识读 · 长票合并</h1>
+  <span class="tag" id="corpus"></span>
+</header>
+
+<main>
+  <section class="panel">
+    <div class="row">
+      <label class="switch" title="故意调换两个工作进程回传分页批次的先后顺序">
+        <input type="checkbox" id="swap">
+        <span>调换工作进程回传顺序</span>
+      </label>
+      <label class="switch" title="把重送/复核清单也纳入本次运行">
+        <input type="checkbox" id="resend" checked disabled>
+        <span class="dim">含重送复核</span>
+      </label>
+      <button id="run">运行合并</button>
+      <span class="meta" id="runmeta"></span>
+    </div>
+    <div class="row kpis" id="kpis"></div>
+  </section>
+
+  <section class="panel">
+    <div class="row">
+      <strong>按票根号翻查</strong>
+      <input type="text" id="key" placeholder="如 T-000 / R-7777" autocomplete="off">
+      <input type="text" id="store" placeholder="售卖点(可选) S1/S2" autocomplete="off" style="width:170px">
+      <button id="open">打开整票明细</button>
+      <span class="meta" id="openmeta"></span>
+    </div>
+    <div id="detail"></div>
+  </section>
+
+  <section class="panel">
+    <div class="row"><strong>待复核清单</strong>
+      <span class="meta">从每个工作进程的实际行框回溯到物理页</span></div>
+    <div class="scroll" style="margin-top:10px">
+      <table id="review"><thead><tr>
+        <th>票根号</th><th>售卖点</th><th>原因</th><th>实收页</th><th>缺页</th>
+        <th>工作进程</th><th>物理页</th><th>行框</th><th>凭据</th>
+      </tr></thead><tbody></tbody></table>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="row"><strong>吞吐自检</strong>
+      <button id="bench">四核满跑 1800 页/分</button>
+      <span class="meta" id="benchmeta"></span></div>
+  </section>
+</main>
+
+<script>
+const $ = s => document.querySelector(s);
+let lastRun = null;
+
+async function jget(url) { const r = await fetch(url); return r.json(); }
+function pct(x){ return (x*100).toFixed(2)+'%'; }
+function money(s){ return s; }
+
+async function loadState(){
+  const s = await jget('/api/state');
+  $('#corpus').textContent =
+    `${s.declared_tickets} 张票根 · ${s.physical_pages} 物理页 · 重送 ${s.resend_pages} 帧`;
+}
+
+async function run(){
+  const btn=$('#run'); btn.disabled=true; $('#runmeta').textContent='合并中…';
+  const t0=performance.now();
+  const body={swap:$('#swap').checked};
+  const r=await fetch('/api/run',{method:'POST',headers:{'Content-Type':'application/json'},
+                                  body:JSON.stringify(body)});
+  const d=await r.json();
+  lastRun=d;
+  const dt=((performance.now()-t0)/1000).toFixed(2);
+  btn.disabled=false;
+  $('#runmeta').textContent = `完成 · ${dt}s · 回传顺序：${body.swap?'已调换':'常规'}`;
+  renderKpis(d); renderReview(d.review);
+}
+
+function renderKpis(d){
+  const totalLedger=d.stores.reduce((a,s)=>a+s.ledger_fen,0);
+  const totalBooked=d.stores.reduce((a,s)=>a+s.booked_fen,0);
+  const spill=d.stores.reduce((a,s)=>a+s.spill_fen,0);
+  const frozen=d.stores.flatMap(s=>s.tickets).filter(t=>t.status==='frozen').length;
+  const kp=[
+    ['台账合计', money((totalLedger/100).toFixed(2)), ''],
+    ['已入账', money((totalBooked/100).toFixed(2)), totalBooked+spill===totalLedger?'ok':'bad'],
+    ['溢出', money((spill/100).toFixed(2)), spill?'warn':''],
+    ['冻结未入账', frozen, frozen?'warn':''],
+    ['全店平账', d.balanced?'是':'否', d.balanced?'ok':'bad'],
+  ];
+  $('#kpis').innerHTML = kp.map(([l,v,c])=>
+    `<div class="kpi"><div class="n ${c}">${v}</div><div class="l">${l}</div></div>`).join('');
+}
+
+function renderReview(rows){
+  const tb=$('#review tbody');
+  if(!rows.length){ tb.innerHTML='<tr><td colspan="9" class="dim">无待复核项</td></tr>'; return; }
+  tb.innerHTML = rows.map(e=>{
+    const f=(e.frames&&e.frames[0])||{};
+    const reason=e.reason==='resend_refused_balanced'
+      ? '<span class="pill warn">重送已拒·原卷平账</span>'
+      : `<span class="pill bad">${e.reason}</span>`;
+    return `<tr>
+      <td>${e.ticket_key}</td><td>${e.store_id||''}</td><td>${reason}</td>
+      <td>${e.received_pages.length?e.received_pages.length:'—'}</td>
+      <td>${e.missing_pages.length?e.missing_pages.join(','):'—'}</td>
+      <td>${f.worker_id||''}${f.delivered_by&&f.delivered_by!==f.worker_id?
+           ` <span class="dim">(由 ${f.delivered_by} 送达)</span>`:''}</td>
+      <td>${f.page_no!=null?f.page_no:'—'}</td>
+      <td>${f.n_lines!=null?f.n_lines:'—'}</td>
+      <td class="dim">${f.frame_digest||''}</td>
+    </tr>`;
+  }).join('');
+}
+
+async function openTicket(){
+  const key=$('#key').value.trim(); const store=$('#store').value.trim();
+  if(!key){ $('#openmeta').textContent='请输入票根号'; return; }
+  $('#openmeta').textContent='查询中…';
+  const d=await jget(`/api/ticket?key=${encodeURIComponent(key)}&store=${encodeURIComponent(store)}`);
+  if(d.error){ $('#openmeta').textContent=d.error; $('#detail').innerHTML=''; return; }
+  $('#openmeta').textContent='';
+  $('#detail').innerHTML = d.tickets.map(t=>{
+    const rows=t.lines.map(l=>
+      `<tr><td class="num dim">${l.page_no??'—'}</td><td class="num dim">${l.line_idx<0?'':l.line_idx}</td>
+       <td>${l.text.replace(/</g,'&lt;')}</td><td class="num">${l.amount}</td>
+       <td class="num">${pct(l.posterior)}</td></tr>`).join('');
+    return `<div style="margin-top:14px">
+      <div class="row">
+        <strong>${t.ticket_key}</strong><span class="pill">${t.store_id}</span>
+        <span class="${t.balanced?'ok':'bad'}">${t.balanced?'已平账':'未平账'}</span>
+        <span class="meta">页序 ${t.page_order.join(' → ')} · ${t.line_count} 行 ·
+          合并 ${t.merged_total} · 台账 ${t.ledger_total} · 溢出 ${t.spill}</span>
+      </div>
+      <div class="scroll" style="margin-top:8px">
+        <table id="detail"><thead><tr><th>页</th><th>行号</th><th>商品行</th>
+          <th>金额</th><th>后验</th></tr></thead><tbody>${rows}</tbody></table>
+      </div></div>`;
+  }).join('');
+}
+
+async function bench(){
+  const btn=$('#bench'); btn.disabled=true; $('#benchmeta').textContent='跑分中…';
+  const d=await jget('/api/benchmark?workers=4&mult=6');
+  btn.disabled=false;
+  $('#benchmeta').innerHTML =
+    `${d.pages} 页 / ${d.workers} 进程 · ${d.pages_per_minute.toFixed(0)} 页/分 ·
+     <span class="${d.passed?'ok':'bad'}">${d.passed?'达标':'未达标'}</span>
+     <span class="dim">(下限 ${d.target_per_minute})</span>`;
+}
+
+$('#run').onclick=run; $('#open').onclick=openTicket;
+$('#key').addEventListener('keydown',e=>{ if(e.key==='Enter') openTicket(); });
+$('#bench').onclick=bench;
+loadState();
+run();
+</script>
+</body>
+</html>
