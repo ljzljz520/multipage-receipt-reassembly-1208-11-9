@@ -32,6 +32,27 @@ TOTAL_RE = re.compile(r"^合计\s+([\d.]+)$")
 SPILL_RE = re.compile(r"^溢出补记\s+([\d.]+)$")
 SKU_RE = re.compile(r"^(S\d+)-(.+)-(\d{5})\s")
 
+# Payment footer lines emitted on the final continuation page.  The shift
+# daily page books from exactly these recognized fields -- never from the
+# transport envelope or the receive order.
+PAY_METHOD_RE = re.compile(
+    r"(?:收款方式|支付方式|付款方式)\s*[:：]?\s*"
+    r"(现金|现钞|纸币|微信支付|微信|WeChat|wechat|支付宝|Alipay|alipay|"
+    r"银行卡|刷卡|银联|云闪付|POS|pos)"
+)
+TAIL_RE = re.compile(r"(?:尾款|实收金额|实收|实付金额|实付|已收金额|已收)\s*[:：]?\s*([0-9]+(?:\.[0-9]{1,2})?)")
+PAY_TXN_RE = re.compile(r"(?:收款流水号?|交易流水号?|支付流水号?|流水号)\s*[:：]?\s*([A-Za-z0-9][A-Za-z0-9\-]*)")
+PAY_TIME_RE = re.compile(r"(?:收款时间|支付时间|成交时间|落袋时间)\s*[:：]?\s*(\d{1,2}):(\d{2})")
+PAY_CASHIER_RE = re.compile(r"(?:当班)?收银员\s*[:：]?\s*([A-Za-z0-9\-_]+)")
+
+PAY_METHOD_CANON = {
+    "现金": "cash", "现钞": "cash", "纸币": "cash",
+    "微信支付": "wechat", "微信": "wechat", "WeChat": "wechat", "wechat": "wechat",
+    "支付宝": "alipay", "Alipay": "alipay", "alipay": "alipay",
+    "银行卡": "card", "刷卡": "card", "银联": "card", "云闪付": "card",
+    "POS": "card", "pos": "card",
+}
+
 
 @dataclass(slots=True)
 class Row:
@@ -58,6 +79,13 @@ class ParsedPage:
     spill_fen: int
     rows: list[Row]
     conflicts: list[str] = field(default_factory=list)
+    # Recognized payment footer (only populated where the ink carries it).
+    pay_method: Optional[str] = None      # canonical: cash/wechat/alipay/card
+    pay_method_raw: Optional[str] = None
+    pay_tail_fen: Optional[int] = None    # 尾款 / 实收 in integer fen
+    pay_txn: Optional[str] = None         # payment transaction id (idempotency key)
+    paid_at: Optional[int] = None        # minute of day from 收款时间 HH:MM
+    pay_cashier: Optional[str] = None
 
     @property
     def min_line_idx(self) -> int:
@@ -81,6 +109,8 @@ def parse_page(page: RawPage) -> ParsedPage:
     is_last = page.is_last
     total_fen = page.raw_total_fen
     spill_fen = 0
+    pay_method = pay_method_raw = pay_txn = pay_cashier = None
+    pay_tail_fen = paid_at = None
     body: list[tuple[str, int, str, str, int, float]] = []
 
     for ln in page.lines:
@@ -103,6 +133,27 @@ def parse_page(page: RawPage) -> ParsedPage:
         m = SPILL_RE.match(text)
         if m:
             spill_fen = to_fen(m.group(1))
+            continue
+        m = PAY_METHOD_RE.search(text)
+        if m:
+            pay_method_raw = m.group(1)
+            pay_method = PAY_METHOD_CANON.get(pay_method_raw, pay_method)
+            continue
+        m = TAIL_RE.match(text)
+        if m:
+            pay_tail_fen = to_fen(m.group(1))
+            continue
+        m = PAY_TXN_RE.search(text)
+        if m:
+            pay_txn = m.group(1)
+            continue
+        m = PAY_TIME_RE.search(text)
+        if m:
+            paid_at = int(m.group(1)) * 60 + int(m.group(2))
+            continue
+        m = PAY_CASHIER_RE.search(text)
+        if m:
+            pay_cashier = m.group(1)
             continue
         m = SKU_RE.match(text)
         if m:
@@ -153,6 +204,9 @@ def parse_page(page: RawPage) -> ParsedPage:
         pages_expected=header_pages if header_pages is not None else page.pages_expected,
         is_last=is_last, total_fen=total_fen, spill_fen=spill_fen,
         rows=rows, conflicts=conflicts,
+        pay_method=pay_method, pay_method_raw=pay_method_raw,
+        pay_tail_fen=pay_tail_fen, pay_txn=pay_txn,
+        paid_at=paid_at, pay_cashier=pay_cashier,
     )
 
 
@@ -469,6 +523,18 @@ class MergeEngine:
     # ------------------------------------------------------------------
     def results(self) -> dict[tuple[str, str], TicketResult]:
         return dict(self._finalized)
+
+    def pages_of(self, key: tuple[str, str]) -> list[ParsedPage]:
+        """Every parsed frame currently held for one merged ticket.
+
+        Frames evicted under a tight resource budget live in the spill file;
+        reload them so post-flush readers (the shift daily page) see the whole
+        roll even if the ticket was finalized before later evictions.
+        """
+        if key in self._spilled:
+            self._reload(key)
+        slots = self._tickets.get(key, {})
+        return [pp for pp in slots.values() if pp is not None]
 
     def review_entries(self, results: Optional[dict[tuple[str, str], TicketResult]] = None) -> list[ReviewEntry]:
         results = results or self._finalized

@@ -52,6 +52,16 @@ class RawPage:
     send_seq: int = 0            # arrival sequence, used for reordering tests
     margin_hint: float = 0.0     # top margin in mm, helps page_no inference
     lines: list[RawLine] = field(default_factory=list)
+    # Shift settlement envelope: absolute minute axis from the business-day
+    # 00:00 (negative = printed before midnight) and the cashier who printed
+    # this physical frame.  The ink lines stay the identity evidence; these
+    # fields only drive hand-over attribution and the reverse lookup.
+    printed_at: int = 0
+    cashier_id: str = ""
+    # Non-empty when this frame is a reprint/supplement clone of the original
+    # page uid.  Reprints are idempotent duplicates and must never be counted
+    # as the other shift's original proxy pages.
+    reprint_of: str = ""
 
     # ------------------------------------------------------------------
     @property
@@ -103,6 +113,9 @@ class RawPage:
             "dotmatrix": self.dotmatrix,
             "send_seq": self.send_seq,
             "margin_hint": self.margin_hint,
+            "printed_at": self.printed_at,
+            "cashier_id": self.cashier_id,
+            "reprint_of": self.reprint_of,
             "frame_digest": self.frame_digest,
             "lines": [ln.as_dict() for ln in self.lines],
         }
@@ -122,6 +135,9 @@ class RawPage:
             dotmatrix=d.get("dotmatrix", False),
             send_seq=d.get("send_seq", 0),
             margin_hint=d.get("margin_hint", 0.0),
+            printed_at=d.get("printed_at", 0),
+            cashier_id=d.get("cashier_id", ""),
+            reprint_of=d.get("reprint_of", ""),
             lines=[RawLine(**ln) if isinstance(ln, dict) else ln for ln in d.get("lines", [])],
         )
 

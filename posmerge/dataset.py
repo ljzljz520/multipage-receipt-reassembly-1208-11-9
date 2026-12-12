@@ -283,3 +283,14 @@ def generate_dataset(seed: int = 20241211, declared: int = 50) -> Dataset:
         worker_store=worker_store,
         ledgers=ledgers,
     )
+
+
+# Shift daily-settlement corpus (3 shifts x 300 = 900 payment records).  It
+# lives in posmerge.shift alongside the settlement engine; re-exported here so
+# ``from posmerge.dataset import generate_shift_dataset`` keeps working.
+from .shift import (  # noqa: E402,F401
+    PaymentRecord as ShiftPaymentRecord,
+    Shift as ShiftDef,
+    ShiftCorpus,
+    generate_shift_corpus as generate_shift_dataset,
+)
